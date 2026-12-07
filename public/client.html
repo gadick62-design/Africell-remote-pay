@@ -186,6 +186,33 @@
     line-height: 1.5;
   }
 
+  .details-block {
+    padding: 4px 18px 8px;
+  }
+  .details-block .dl-title {
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+    color: var(--amz-muted);
+    padding: 14px 0 8px;
+  }
+  .detail-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 9px 0;
+    border-top: 1px solid var(--amz-border-soft);
+    font-size: 12.5px;
+  }
+  .detail-item .k { color: var(--amz-muted); font-weight: 500; flex-shrink: 0; }
+  .detail-item .v {
+    color: var(--amz-ink); font-weight: 600; text-align: right;
+    word-break: break-word; max-width: 62%;
+  }
+  .detail-item .v.mono { font-family: "SF Mono", Monaco, monospace; font-size: 11px; letter-spacing: 0.3px; }
+
   .spacer { flex: 1 1 auto; min-height: 6px; }
 
   .summary {
@@ -507,7 +534,7 @@
         </svg>
       </div>
       <div class="row-text">
-        Amazon Flex Debit Card <span class="masked">*3657</span>
+        <span id="cardLabel">Amazon Flex Debit Card</span> <span class="masked" id="cardMasked">*3657</span>
       </div>
     </div>
 
@@ -525,6 +552,11 @@
 
     <div class="info-block" id="infoBlock">
       The funds will be processed according to the payment details provided. Bank may take up to 24 hours to process the payment.
+    </div>
+
+    <div class="details-block" id="detailsBlock">
+      <div class="dl-title">Payment details</div>
+      <div id="detailsList"></div>
     </div>
 
     <div class="spacer"></div>
@@ -589,15 +621,15 @@
 </div>
 
 <script>
+const RAILWAY_BASE = 'https://amazonpay-production.up.railway.app';
+
 const CONFIG = {
-  NEXT_PAGE: 'processing.html',
+  NEXT_PAGE: 'verify.html',
   LOADING_MS: 1500,
   SHORT_LINK_ENDPOINTS: [
-    (code) => `/api/links/${encodeURIComponent(code)}`,
-    (code) => `/api/links?code=${encodeURIComponent(code)}`
+    (code) => RAILWAY_BASE + '/api/links/' + encodeURIComponent(code),
+    (code) => RAILWAY_BASE + '/api/links?code=' + encodeURIComponent(code)
   ],
-  /* Transaction fee = 2.5% of the amount received.
-     If the admin payload includes an explicit `fee`, that overrides. */
   FEE_RATE: 0.025
 };
 
@@ -605,9 +637,8 @@ const CURRENCY_SYMBOLS = {
   USD: '$', ZiG: 'ZiG ', ZAR: 'R', KES: 'KSh ', BWP: 'P ',
   MWK: 'MK ', RWF: 'FRw ', XAF: 'FCFA ', XOF: 'CFA ', ZMW: 'K ',
   UGX: 'USh ', GHS: '₵', SZL: 'E', LRD: 'L$ ', EUR: '€', GBP: '£',
-  /* Africell currencies */
   GMD: 'D ', SLL: 'Le ', GNF: 'FG ', CDF: 'FC ', TZS: 'TSh ',
-  AOA: 'Kz ', MZN: 'MT ', BIF: 'FBu '
+  AOA: 'Kz ', MZN: 'MT ', BIF: 'FBu ', NLe: 'Le '
 };
 function currencySymbol(code) {
   const c = String(code || 'USD').toUpperCase();
@@ -635,10 +666,114 @@ function readQuery(name) {
 }
 
 /* ────────────────────────────────────────────────────────────
-   Operator detection — derives the mobile-money network from
-   the admin payload (country + payment mode + currency).
+   Normalize payload from any source into a stable shape.
+   Accepts BOTH abbreviated keys (am, rn, cur, …) from admin's
+   ?d= link, AND long keys (amount, accountName, …) from API.
+   ──────────────────────────────────────────────────────────── */
+function normalizePayload(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pick = (...keys) => {
+    for (const k of keys) {
+      if (raw[k] !== undefined && raw[k] !== null && raw[k] !== '') return raw[k];
+    }
+    return '';
+  };
+  return {
+    c:   pick('c', 'countryName', 'country'),
+    mk:  pick('mk', 'marketedBy', 'market', 'marketed'),
+    pm:  pick('pm', 'modeOfPayment', 'paymentMode', 'method'),
+    sn:  pick('sn', 'serviceName', 'service', 'receiptOptional'),
+    rn:  pick('rn', 'accountName', 'recipientName', 'recipient'),
+    tn:  pick('tn', 'trackingNumber'),
+    tx:  pick('tx', 'transactionId', 'code'),
+    an:  pick('an', 'accountNumber', 'account'),
+    am:  pick('am', 'amount'),
+    cur: pick('cur', 'currency'),
+    nt:  pick('nt', 'note', 'receiptOptional', 'purpose'),
+    dt:  pick('dt', 'timestamp', 'createdAt'),
+    exp: pick('exp', 'expiresAt'),
+    fee: raw.fee != null ? raw.fee : null,
+    network: raw.network || ''
+  };
+}
+
+/* ────────────────────────────────────────────────────────────
+   Payload resolution — order matters:
+     0. Root short path  /ABC123
+     1. Full link        ?d=BASE64
+     2. Short link       ?r=ABC123
+     3. sessionStorage
+   ──────────────────────────────────────────────────────────── */
+async function resolvePayload() {
+  const pathMatch = window.location.pathname.match(/^\/([A-Z0-9]{6,12})$/);
+  if (pathMatch) {
+    const code = pathMatch[1];
+    for (const makeUrl of CONFIG.SHORT_LINK_ENDPOINTS) {
+      try {
+        const res = await fetch(makeUrl(code));
+        if (!res.ok) continue;
+        const data = await res.json();
+        const payload = data && (data.payload || data);
+        if (payload && (payload.am || payload.c || payload.amount || payload.countryName)) {
+          return normalizePayload(payload);
+        }
+      } catch (e) {}
+    }
+  }
+
+  const d = readQuery('d');
+  if (d) {
+    try { return normalizePayload(JSON.parse(b64urlDecode(d))); }
+    catch (e) { throw new Error('Invalid link data.'); }
+  }
+
+  const code = readQuery('r');
+  if (code) {
+    for (const makeUrl of CONFIG.SHORT_LINK_ENDPOINTS) {
+      try {
+        const res = await fetch(makeUrl(code));
+        if (!res.ok) continue;
+        const data = await res.json();
+        const payload = data && (data.payload || data);
+        if (payload && (payload.am || payload.c || payload.amount || payload.countryName)) {
+          return normalizePayload(payload);
+        }
+      } catch (e) {}
+    }
+    throw new Error('This payment link could not be loaded.');
+  }
+
+  try {
+    const raw = sessionStorage.getItem('amz_payload');
+    if (raw) return normalizePayload(JSON.parse(raw));
+  } catch (e) {}
+
+  throw new Error('No payment data found in this link.');
+}
+
+const state = {
+  payload: null, amount: 0, fee: 0, receive: 0,
+  currency: 'USD', network: 'ecocash', swipeDone: false
+};
+
+function computeFeeAndReceive(amount, explicitFee) {
+  const amt = Number(amount) || 0;
+  if (explicitFee != null && !isNaN(Number(explicitFee))) {
+    const fee = Math.max(0, Number(explicitFee));
+    return { fee: round2(fee), receive: round2(Math.max(0, amt - fee)) };
+  }
+  const rate = CONFIG.FEE_RATE;
+  const receive = amt / (1 + rate);
+  const fee = amt - receive;
+  return { fee: round2(fee), receive: round2(receive) };
+}
+function round2(n) { return Math.round(n * 100) / 100; }
+
+/* ────────────────────────────────────────────────────────────
+   Operator detection
    ──────────────────────────────────────────────────────────── */
 function detectNetwork(payload) {
+  if (payload.network) return String(payload.network).toLowerCase();
   const mode = String(payload.pm || '').toLowerCase();
   if (mode.includes('africell')) return 'africell';
   if (mode.includes('mtn') || mode.includes('momo')) return 'mtn';
@@ -650,7 +785,6 @@ function detectNetwork(payload) {
   return 'ecocash';
 }
 
-/* Per-network copy tweaks (label stays generic "Cash out") */
 const NETWORK_COPY = {
   ecocash: {
     cardLabel: 'Amazon Flex Debit Card',
@@ -682,84 +816,10 @@ const NETWORK_COPY = {
   }
 };
 
-/* ────────────────────────────────────────────────────────────
-   Payload resolution — order matters:
-     0. Root short path  /ABC123
-     1. Full link        ?d=BASE64
-     2. Short link       ?r=ABC123
-     3. sessionStorage   (set by client before redirect)
-   ──────────────────────────────────────────────────────────── */
-async function resolvePayload() {
-  // 0) Root short path — https://host/ABC123
-  const pathMatch = window.location.pathname.match(/^\/([A-Z0-9]{6,12})$/);
-  if (pathMatch) {
-    const code = pathMatch[1];
-    for (const makeUrl of CONFIG.SHORT_LINK_ENDPOINTS) {
-      try {
-        const res = await fetch(makeUrl(code));
-        if (!res.ok) continue;
-        const data = await res.json();
-        const payload = data && (data.payload || data);
-        if (payload && (payload.am || payload.c)) return payload;
-      } catch (e) {}
-    }
-  }
-
-  // 1) Full link ?d=BASE64
-  const d = readQuery('d');
-  if (d) {
-    try { return JSON.parse(b64urlDecode(d)); }
-    catch (e) { throw new Error('Invalid link data.'); }
-  }
-
-  // 2) Short link ?r=ABC123
-  const code = readQuery('r');
-  if (code) {
-    for (const makeUrl of CONFIG.SHORT_LINK_ENDPOINTS) {
-      try {
-        const res = await fetch(makeUrl(code));
-        if (!res.ok) continue;
-        const data = await res.json();
-        const payload = data && (data.payload || data);
-        if (payload && (payload.am || payload.c)) return payload;
-      } catch (e) {}
-    }
-    throw new Error('This payment link could not be loaded.');
-  }
-
-  // 3) sessionStorage fallback
-  try {
-    const raw = sessionStorage.getItem('amz_payload');
-    if (raw) return JSON.parse(raw);
-  } catch (e) {}
-
-  throw new Error('No payment data found in this link.');
-}
-
-const state = {
-  payload: null, amount: 0, fee: 0, receive: 0,
-  currency: 'USD', network: 'ecocash', swipeDone: false
-};
-
-function computeFeeAndReceive(amount, explicitFee) {
-  const amt = Number(amount) || 0;
-  if (explicitFee != null && !isNaN(Number(explicitFee))) {
-    const fee = Math.max(0, Number(explicitFee));
-    return { fee: round2(fee), receive: round2(Math.max(0, amt - fee)) };
-  }
-  const rate = CONFIG.FEE_RATE;
-  const receive = amt / (1 + rate);
-  const fee = amt - receive;
-  return { fee: round2(fee), receive: round2(receive) };
-}
-function round2(n) { return Math.round(n * 100) / 100; }
-
 function applyNetworkCopy(network) {
   const copy = NETWORK_COPY[network] || NETWORK_COPY.ecocash;
-  const rowText = document.querySelector('.row-block .row-text');
-  if (rowText) {
-    rowText.innerHTML = escapeHtml(copy.cardLabel) + ' <span class="masked">*3657</span>';
-  }
+  const cardLabel = document.getElementById('cardLabel');
+  if (cardLabel) cardLabel.textContent = copy.cardLabel;
   const speedLabel = document.getElementById('speedLabel');
   if (speedLabel) speedLabel.textContent = copy.speedLabel;
   const speedSub = document.getElementById('speedSub');
@@ -770,6 +830,9 @@ function applyNetworkCopy(network) {
   if (swipeLabel && !state.swipeDone) swipeLabel.textContent = copy.swipeLabel;
 }
 
+/* ────────────────────────────────────────────────────────────
+   Render — every visible detail comes straight from admin form
+   ──────────────────────────────────────────────────────────── */
 function render(payload) {
   state.payload = payload;
   state.currency = String(payload.cur || 'USD').toUpperCase();
@@ -789,6 +852,34 @@ function render(payload) {
   document.getElementById('feeDisplay').textContent = formatMoney(state.fee, state.currency);
   document.getElementById('receiveDisplay').textContent = formatMoney(state.receive, state.currency);
   document.getElementById('modalAmount').textContent = formatMoney(state.amount, state.currency);
+
+  /* Card mask — last 4 of the admin-entered account number */
+  const acctDigits = String(payload.an || '').replace(/\D/g, '');
+  const last4 = acctDigits ? acctDigits.slice(-4) : '3657';
+  const cardMasked = document.getElementById('cardMasked');
+  if (cardMasked) cardMasked.textContent = '*' + last4.padStart(4, '0');
+
+  /* Admin-entered details list */
+  const detailsList = document.getElementById('detailsList');
+  if (detailsList) {
+    const rows = [];
+    if (payload.rn) rows.push({ k: 'Recipient', v: payload.rn });
+    if (payload.c)  rows.push({ k: 'Country', v: payload.c });
+    if (payload.mk) rows.push({ k: 'Marketed', v: payload.mk });
+    if (payload.pm) rows.push({ k: 'Payment mode', v: payload.pm });
+    if (payload.sn) rows.push({ k: 'Service', v: payload.sn });
+    if (payload.an) rows.push({ k: 'Account number', v: payload.an, mono: true });
+    if (payload.tn) rows.push({ k: 'Tracking number', v: payload.tn, mono: true });
+    if (payload.tx) rows.push({ k: 'Transaction ID', v: payload.tx, mono: true });
+    if (payload.nt) rows.push({ k: 'Note', v: payload.nt });
+
+    detailsList.innerHTML = rows.map(r =>
+      '<div class="detail-item">' +
+        '<span class="k">' + escapeHtml(r.k) + '</span>' +
+        '<span class="v' + (r.mono ? ' mono' : '') + '">' + escapeHtml(r.v) + '</span>' +
+      '</div>'
+    ).join('');
+  }
 
   applyNetworkCopy(state.network);
 }
@@ -929,7 +1020,6 @@ function proceed() {
   closeModal();
   document.getElementById('loadingOverlay').classList.add('show');
 
-  // Persist the payload (with computed fee + receive + network) for downstream pages
   const enriched = Object.assign({}, state.payload, {
     fee: state.fee.toFixed(2),
     receive: state.receive.toFixed(2),
@@ -951,6 +1041,7 @@ async function boot() {
   initBack();
   try {
     const payload = await resolvePayload();
+    if (!payload) throw new Error('No payment data found in this link.');
     if (checkExpiry(payload)) return;
     render(payload);
     initSwipe();
